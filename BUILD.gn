@@ -1,0 +1,26 @@
+import("//build/cpp/cpp_interface.gni")
+
+cpp_interface("headers") {
+  public = [ "include/concurrent/chain_lock.hpp" ]
+
+  # <ours/assert.hpp> and <ours/compiler.hpp>. Kernel toolchains already get
+  # //system/public through BUILDCONFIG.gn, but the host unit tests below do
+  # not, and this library is meant to build in both.
+  public_deps = [ "//system/public" ]
+}
+
+source_set("concurrent") {
+  public_deps = [ ":headers" ]
+  visibility = [ "*" ]
+}
+
+executable("chain-lock-test") {
+  testonly = true
+  sources = [ "test/chain_lock_test.cpp" ]
+  deps = [ ":headers" ]
+}
+
+group("tests") {
+  testonly = true
+  deps = [ ":chain-lock-test" ]
+}
