@@ -24,7 +24,6 @@ namespace concurrent {
 /// opposite orders, which deadlocks any lock whose only offer is "wait until
 /// it is yours".
 ///
-/// The usual way out is one lock over the entire graph -- Zircon's global
 /// `thread_lock` -- and replacing that lock is exactly why this facility
 /// exists. This kernel does not want a global thread lock, so the per-object
 /// locks have to carry an arbitration rule of their own.
@@ -72,7 +71,7 @@ namespace concurrent {
 ///
 /// ## What this class deliberately is not
 ///
-/// It knows nothing about transactions. Zircon makes `ChainLock` a template
+/// It knows nothing about transactions. A wrapped design threads every lock
 /// over a `Transaction` type that supplies the active token and the debug
 /// accounting, so the lock can assert on its own that a first-in-chain
 /// acquisition holds nothing else. Here the token is an explicit argument and
@@ -87,10 +86,6 @@ namespace concurrent {
 /// reached for a lock held by the CPU it interrupted would spin against a
 /// token that can never be released. Enforcing that is the transaction
 /// layer's job as well.
-///
-/// See `zircon/kernel/lib/kconcurrent/docs/chainlock.md` in the Fuchsia tree
-/// for the original write-up, and
-/// `zircon/system/ulib/concurrent/models/chainlock` for its TLA+ model.
 namespace detail {
     /// This library has to be usable from the host unit tests, so it cannot
     /// reach for anything that panics through the kernel's console. Cases
@@ -216,8 +211,8 @@ class TA_CAPABILITY("ChainLock") ChainLock {
         // token, and the decision it drives touches no state the holder
         // published -- but that argument has not been checked against a
         // memory model, and on the architectures this kernel targets an
-        // acquire load costs nothing. Zircon carries the same reservation as
-        // a TODO on its own compare_exchange.
+        // acquire load costs nothing.
+        // TODO: revisit with a standalone compare_exchange audit.
         auto const holder = ChainLockToken{observed};
         if (token < holder) {
             return Result::Retry;
@@ -286,12 +281,8 @@ class TA_CAPABILITY("ChainLock") ChainLock {
         }
     }
 
-    /// Releases the lock, which must be held under |token|.
-    ///
-    /// Zircon splits this into a store of a sentinel, a wake of any parked
-    /// waiters, and only then the store of the unlocked value. That shape is
-    /// for its hybrid spin-then-park waiters; these locks are pure spin
-    /// locks, so the single store is the whole operation.
+    /// Releases the lock, which must be held under |token|. A single release
+    /// store is enough: these locks are pure spin locks with no waiter queue.
     TA_RELEASE()
     auto release(ChainLockToken token) -> void {
         DEBUG_ASSERT(is_held_by(token));

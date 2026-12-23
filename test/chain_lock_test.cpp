@@ -6,8 +6,7 @@
 /// under one token and attempt it under another, and check which of the four
 /// results comes back. What that cannot cover is the part that only shows up
 /// under real concurrency -- that two CPUs walking a graph in opposite orders
-/// both finish -- which is what the TLA+ model in
-/// `zircon/system/ulib/concurrent/models/chainlock` is for.
+/// both finish. That takes a model of the protocol or a run on several CPUs.
 
 #include <cassert>
 
