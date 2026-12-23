@@ -62,6 +62,53 @@ class ChainLockTransaction {
         ustl::Option<T> m_value;
     };
 
+    /// What a thread keeps on its stack while another has its CPU: its transaction, null if it has
+    /// none, and the token the reserved one stands in for.
+    struct SavedState {
+        Derived *transaction{};
+        ChainLockToken token{};
+    };
+
+    /// Before a context switch: the active transaction, if there is one, goes on under the reserved
+    /// token number |index|, which every drawn token gives way to.
+    ///
+    /// Behavior: the transaction stays the active one, and the caller puts its token in the locks it
+    /// keeps across the switch.
+    ///
+    /// Returns:
+    ///   - what restore() takes back, empty with no transaction active.
+    ///
+    /// Pre:
+    ///   - the active transaction is not saved already.
+    ///   - no other CPU uses |index|.
+    [[nodiscard]]
+    static auto save_and_use_reserved_token(u64 index) -> SavedState {
+        auto *const transaction = Derived::active();
+        if (transaction == nullptr) {
+            return {};
+        }
+
+        auto const token = transaction->m_token;
+        detail::require(!token.is_reserved());
+        transaction->m_token = ChainLockToken::reserved(index);
+        return SavedState{transaction, token};
+    }
+
+    /// After a context switch, on the thread switched to: the CPU's slot takes what that thread
+    /// saved, in place of whatever the thread before it left there.
+    ///
+    /// Behavior: |saved|'s transaction is the active one again, under its own token; with an empty
+    /// |saved| none is.
+    ///
+    /// Pre:
+    ///   - |saved| is what the running thread saved, or empty.
+    static auto restore(SavedState const &saved) -> void {
+        if (saved.transaction != nullptr) {
+            saved.transaction->m_token = saved.token;
+        }
+        Derived::set_active(saved.transaction);
+    }
+
     /// Runs |attempt| under one transaction until it returns a value.
     ///
     /// Behavior: |attempt| returns a Result and is run again, under the same token, each time it
@@ -195,7 +242,7 @@ class ChainLockTransaction {
         Derived::set_active(nullptr);
     }
 
-    ChainLockToken const m_token;
+    ChainLockToken m_token;
     u32 m_num_locks_held{0};
     bool m_finalized{false};
 };

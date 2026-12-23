@@ -159,6 +159,25 @@ auto test_opposite_order_walk_resolves() -> void {
     assert(relax.calls == 0);
 }
 
+auto test_a_holder_renames_its_token() -> void {
+    ChainLock lock;
+    auto const drawn = ChainLockTokenGenerator::next();
+    auto const walker = ChainLockTokenGenerator::next();
+    auto const reserved = ChainLockToken::reserved(0);
+
+    assert(lock.try_acquire(drawn) == ChainLock::Result::Ok);
+    assert(lock.try_acquire(walker) == ChainLock::Result::Backoff);
+
+    lock.sync_token(reserved);
+    assert(lock.is_held_by(reserved));
+    assert(lock.try_acquire(walker) == ChainLock::Result::Backoff);
+
+    lock.sync_token(ChainLockTokenGenerator::next());
+    assert(lock.try_acquire(walker) == ChainLock::Result::Retry);
+    lock.release(lock.holder());
+    assert(lock.is_unlocked());
+}
+
 } // namespace
 
 auto main() -> int {
@@ -167,5 +186,6 @@ auto main() -> int {
     test_arbitration();
     test_first_lock_waits_for_an_older_holder();
     test_opposite_order_walk_resolves();
+    test_a_holder_renames_its_token();
     return 0;
 }

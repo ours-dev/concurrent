@@ -232,6 +232,38 @@ TEST_F(ChainLockTransactionTest, ReservedTokensAreOlderThanDrawnOnes) {
     lock.release(youngest);
 }
 
+TEST_F(ChainLockTransactionTest, ASwitchBorrowsTheReservedTokenAndGivesTheTransactionBack) {
+    until_done([]() -> Result<> {
+        auto &transaction = FakeTransaction::active_ref();
+        auto const drawn = transaction.token();
+
+        auto const saved = FakeTransaction::save_and_use_reserved_token(3);
+        EXPECT_EQ(transaction.token(), ChainLockToken::reserved(3));
+        EXPECT_EQ(FakeTransaction::active(), &transaction);
+
+        // The thread switched to has the CPU's slot meanwhile.
+        CPU.active = nullptr;
+        FakeTransaction::restore(saved);
+        EXPECT_EQ(FakeTransaction::active(), &transaction);
+        EXPECT_EQ(transaction.token(), drawn);
+        return FakeTransaction::Done{};
+    });
+}
+
+TEST_F(ChainLockTransactionTest, AThreadWithNoTransactionTakesTheSlotBackEmpty) {
+    auto const nothing = FakeTransaction::save_and_use_reserved_token(0);
+
+    until_done([&]() -> Result<> {
+        // What the slot holds when such a thread is switched to from this one.
+        auto const mine = FakeTransaction::save_and_use_reserved_token(1);
+        FakeTransaction::restore(nothing);
+        EXPECT_EQ(FakeTransaction::active(), nullptr);
+
+        FakeTransaction::restore(mine);
+        return FakeTransaction::Done{};
+    });
+}
+
 using ChainLockTransactionDeathTest = ChainLockTransactionTest;
 
 TEST_F(ChainLockTransactionDeathTest, TransactionsDoNotNest) {
@@ -247,6 +279,15 @@ TEST_F(ChainLockTransactionDeathTest, NothingIsAcquiredAfterFinalize) {
     EXPECT_DEATH(until_done([&]() -> Result<> {
                      FakeTransaction::finalize();
                      Guard const guard{lock};
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, ATransactionIsSavedForOneSwitchAtATime) {
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     static_cast<void>(FakeTransaction::save_and_use_reserved_token(0));
+                     static_cast<void>(FakeTransaction::save_and_use_reserved_token(0));
                      return FakeTransaction::Done{};
                  }),
                  "");

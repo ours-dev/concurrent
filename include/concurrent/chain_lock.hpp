@@ -304,6 +304,18 @@ class TA_CAPABILITY("ChainLock") ChainLock {
         }
     }
 
+    /// Puts |token| in the word of a held lock, in place of the one it was taken under: a holder
+    /// that changes its own claim, as one does across a context switch.
+    ///
+    /// Pre:
+    ///   - the caller holds the lock.
+    auto sync_token(ChainLockToken token) -> void {
+        DEBUG_ASSERT(token.is_valid() && !is_unlocked());
+        // Publishes nothing: the lock stays held, and what its holder wrote is published by the
+        // release.
+        m_state.store(token.value(), std::memory_order_relaxed);
+    }
+
     /// Releases the lock, which must be held under |token|. A single release
     /// store is enough: these locks are pure spin locks with no waiter queue.
     TA_RELEASE()
