@@ -1,12 +1,21 @@
 import("//build/cpp/cpp_interface.gni")
 
 cpp_interface("headers") {
-  public = [ "include/concurrent/chain_lock.hpp" ]
+  public = [
+    "include/concurrent/chain_lock.hpp",
+    "include/concurrent/chain_lock_guard.hpp",
+    "include/concurrent/chain_lock_transaction.hpp",
+  ]
 
   # <ours/assert.hpp> and <ours/compiler.hpp>. Kernel toolchains already get
   # //system/public through BUILDCONFIG.gn, but the host unit tests below do
   # not, and this library is meant to build in both.
-  public_deps = [ "//system/public" ]
+  #
+  # <ustl/option.hpp>, for what a transaction's attempt returns.
+  public_deps = [
+    "//system/lib/ustl:headers",
+    "//system/public",
+  ]
 }
 
 source_set("concurrent") {
@@ -20,7 +29,20 @@ executable("chain-lock-test") {
   deps = [ ":headers" ]
 }
 
+executable("chain-lock-transaction-test") {
+  testonly = true
+  sources = [ "test/chain_lock_transaction_test.cpp" ]
+  deps = [
+    ":headers",
+    "//vendor/googletest:gtest",
+    "//vendor/googletest:gtest_main",
+  ]
+}
+
 group("tests") {
   testonly = true
-  deps = [ ":chain-lock-test" ]
+  deps = [
+    ":chain-lock-test",
+    ":chain-lock-transaction-test",
+  ]
 }

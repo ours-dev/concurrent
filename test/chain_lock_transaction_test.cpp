@@ -1,0 +1,294 @@
+/// SPDX-License-Identifier: MIT
+/// Copyright (c) 2026 ours Developers
+///
+/// The chain lock transaction on a fake environment: one CPU, whose interrupt
+/// flag and active-transaction slot are plain variables. Another CPU is played
+/// by the hook run while the transaction is between two attempts.
+
+#include <concurrent/chain_lock_guard.hpp>
+#include <concurrent/chain_lock_transaction.hpp>
+
+#include <functional>
+
+#include <gtest/gtest.h>
+
+// gtest's TEST_F expands to a leading return type.
+// NOLINTBEGIN(modernize-use-trailing-return-type)
+namespace {
+
+using concurrent::ChainLock;
+using concurrent::ChainLockToken;
+using concurrent::ChainLockTokenGenerator;
+
+struct InterruptsOff {};
+
+class FakeTransaction;
+
+struct FakeCpu {
+    bool interrupts{true};
+    FakeTransaction *active{nullptr};
+    std::function<void()> between_attempts;
+    std::function<void()> on_spin;
+};
+
+FakeCpu CPU;
+
+class FakeTransaction: public concurrent::ChainLockTransaction<FakeTransaction> {
+  public:
+    template <typename Tag>
+    struct StateSaver;
+
+    struct Relax {
+        auto operator()() const -> void {
+            if (CPU.on_spin) {
+                CPU.on_spin();
+            }
+        }
+    };
+
+    static auto active() -> FakeTransaction * {
+        return CPU.active;
+    }
+
+    static auto set_active(FakeTransaction *transaction) -> void {
+        CPU.active = transaction;
+    }
+};
+
+template <>
+struct FakeTransaction::StateSaver<InterruptsOff> {
+    StateSaver() : saved(CPU.interrupts) {
+        CPU.interrupts = false;
+    }
+
+    ~StateSaver() {
+        CPU.interrupts = saved;
+    }
+
+    auto relax() -> void {
+        CPU.interrupts = saved;
+        if (CPU.between_attempts) {
+            CPU.between_attempts();
+        }
+        CPU.interrupts = false;
+    }
+
+    bool saved;
+};
+
+using Guard = concurrent::ChainLockGuard<FakeTransaction>;
+template <typename T = FakeTransaction::Done>
+using Result = FakeTransaction::Result<T>;
+using Action = FakeTransaction::Action;
+
+template <typename Attempt>
+auto until_done(Attempt &&attempt) {
+    return FakeTransaction::until_done(InterruptsOff{}, attempt);
+}
+
+class ChainLockTransactionTest: public testing::Test {
+  protected:
+    void SetUp() override {
+        CPU = FakeCpu{};
+    }
+};
+
+TEST_F(ChainLockTransactionTest, AnAttemptRunsUnderAnActiveTransactionWithItsStateSaved) {
+    ChainLock lock;
+
+    auto const value = until_done([&]() -> Result<int> {
+        EXPECT_FALSE(CPU.interrupts);
+        EXPECT_NE(FakeTransaction::active(), nullptr);
+
+        Guard const guard{lock};
+        EXPECT_EQ(FakeTransaction::active_ref().num_locks_held(), 1u);
+        EXPECT_TRUE(lock.is_held_by(FakeTransaction::active_ref().token()));
+        return 7;
+    });
+
+    EXPECT_EQ(value, 7);
+    EXPECT_TRUE(CPU.interrupts);
+    EXPECT_EQ(FakeTransaction::active(), nullptr);
+    EXPECT_TRUE(lock.is_unlocked());
+}
+
+TEST_F(ChainLockTransactionTest, AnAttemptMayReturnNothing) {
+    auto runs = 0;
+    until_done([&]() -> Result<> {
+        ++runs;
+        return FakeTransaction::Done{};
+    });
+    EXPECT_EQ(runs, 1);
+}
+
+TEST_F(ChainLockTransactionTest, ABackoffKeepsTheTokenAndRestoresTheSavedState) {
+    // Drawn before the transaction's, so older: the transaction has to give way.
+    auto const older = ChainLockTokenGenerator::next();
+
+    ChainLock first;
+    ChainLock second;
+    ASSERT_EQ(second.try_acquire(older), ChainLock::Result::Ok);
+
+    auto backoffs = 0;
+    CPU.between_attempts = [&] {
+        ++backoffs;
+        EXPECT_TRUE(CPU.interrupts);
+        EXPECT_EQ(FakeTransaction::active(), nullptr);
+        EXPECT_TRUE(first.is_unlocked());
+        second.release(older);
+    };
+
+    ChainLockToken tokens[2];
+    auto attempts = 0;
+    until_done([&]() -> Result<> {
+        tokens[attempts++] = FakeTransaction::active_ref().token();
+
+        Guard const first_guard{first};
+        Guard second_guard{second, Guard::DEFER};
+        if (!second_guard.acquire_or_backoff()) {
+            return Action::Backoff;
+        }
+        return FakeTransaction::Done{};
+    });
+
+    EXPECT_EQ(backoffs, 1);
+    EXPECT_EQ(attempts, 2);
+    EXPECT_EQ(tokens[0], tokens[1]);
+    EXPECT_TRUE(CPU.interrupts);
+    EXPECT_TRUE(first.is_unlocked());
+    EXPECT_TRUE(second.is_unlocked());
+}
+
+TEST_F(ChainLockTransactionTest, TheFirstLockWaitsForAnOlderHolder) {
+    auto const older = ChainLockTokenGenerator::next();
+
+    ChainLock lock;
+    ASSERT_EQ(lock.try_acquire(older), ChainLock::Result::Ok);
+    CPU.on_spin = [&] { lock.release(older); };
+
+    until_done([&]() -> Result<> {
+        Guard const guard{lock};
+        return FakeTransaction::Done{};
+    });
+
+    EXPECT_TRUE(lock.is_unlocked());
+}
+
+TEST_F(ChainLockTransactionTest, AGuardReleasesOnceWhetherAskedToOrNot) {
+    ChainLock first;
+    ChainLock held;
+    auto const other = ChainLockTokenGenerator::next();
+    ASSERT_EQ(held.try_acquire(other), ChainLock::Result::Ok);
+
+    until_done([&]() -> Result<> {
+        Guard guard{first};
+        guard.release();
+        EXPECT_TRUE(first.is_unlocked());
+        EXPECT_EQ(FakeTransaction::active_ref().num_locks_held(), 0u);
+
+        Guard refused{held, Guard::DEFER};
+        EXPECT_FALSE(refused.try_acquire());
+        EXPECT_EQ(FakeTransaction::active_ref().num_locks_held(), 0u);
+        return FakeTransaction::Done{};
+    });
+
+    held.release(other);
+}
+
+TEST_F(ChainLockTransactionTest, RestartOpensAFinalizedTransactionAgain) {
+    ChainLock first;
+    ChainLock second;
+
+    until_done([&]() -> Result<> {
+        auto &transaction = FakeTransaction::active_ref();
+        Guard const first_guard{first};
+
+        FakeTransaction::finalize();
+        EXPECT_TRUE(transaction.is_finalized());
+        FakeTransaction::restart();
+        EXPECT_FALSE(transaction.is_finalized());
+
+        Guard second_guard{second, Guard::DEFER};
+        EXPECT_TRUE(second_guard.try_acquire());
+        return FakeTransaction::Done{};
+    });
+}
+
+TEST_F(ChainLockTransactionTest, ReservedTokensAreOlderThanDrawnOnes) {
+    auto const oldest = ChainLockToken::reserved(0);
+    auto const youngest = ChainLockToken::reserved(ChainLockToken::RESERVED_VALUES - 1);
+    auto const drawn = ChainLockTokenGenerator::next();
+
+    EXPECT_TRUE(oldest.is_reserved());
+    EXPECT_TRUE(youngest.is_reserved());
+    EXPECT_FALSE(drawn.is_reserved());
+    EXPECT_FALSE(ChainLockToken{}.is_reserved());
+    EXPECT_LT(oldest, youngest);
+    EXPECT_LT(youngest, drawn);
+
+    ChainLock lock;
+    ASSERT_EQ(lock.try_acquire(youngest), ChainLock::Result::Ok);
+    EXPECT_EQ(lock.try_acquire(drawn), ChainLock::Result::Backoff);
+    lock.release(youngest);
+}
+
+using ChainLockTransactionDeathTest = ChainLockTransactionTest;
+
+TEST_F(ChainLockTransactionDeathTest, TransactionsDoNotNest) {
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     until_done([]() -> Result<> { return FakeTransaction::Done{}; });
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, NothingIsAcquiredAfterFinalize) {
+    ChainLock lock;
+    EXPECT_DEATH(until_done([&]() -> Result<> {
+                     FakeTransaction::finalize();
+                     Guard const guard{lock};
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, FinalizeAndRestartTakeTurns) {
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     FakeTransaction::finalize();
+                     FakeTransaction::finalize();
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     FakeTransaction::restart();
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, TheFirstLockIsTakenWithNoneHeld) {
+    ChainLock first;
+    ChainLock second;
+    EXPECT_DEATH(until_done([&]() -> Result<> {
+                     Guard const first_guard{first};
+                     Guard const second_guard{second};
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, ABackoffOrAnEndWithALockHeldTraps) {
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     FakeTransaction::active_ref().note_acquired();
+                     return Action::Backoff;
+                 }),
+                 "");
+    EXPECT_DEATH(until_done([]() -> Result<> {
+                     FakeTransaction::active_ref().note_acquired();
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+} // namespace
+// NOLINTEND(modernize-use-trailing-return-type)

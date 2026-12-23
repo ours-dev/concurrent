@@ -112,8 +112,24 @@ class ChainLockToken {
     /// ChainLock needs no constructor to run before it is usable.
     static constexpr u64 UNLOCKED_VALUE = 0;
 
-    /// Tokens are therefore handed out from one upwards.
+    /// The smallest token.
     static constexpr u64 FIRST_VALUE = UNLOCKED_VALUE + 1;
+
+    /// How many of the smallest tokens are never drawn: an environment gives them out itself, to a
+    /// holder that every drawn token has to give way to.
+    static constexpr u64 RESERVED_VALUES = 4096;
+
+    /// The first token ChainLockTokenGenerator hands out.
+    static constexpr u64 FIRST_DRAWN_VALUE = FIRST_VALUE + RESERVED_VALUES;
+
+    /// The reserved token number |index|.
+    ///
+    /// Pre:
+    ///   - |index| is below RESERVED_VALUES, or the call traps.
+    static constexpr auto reserved(u64 index) -> ChainLockToken {
+        detail::require(index < RESERVED_VALUES);
+        return ChainLockToken{FIRST_VALUE + index};
+    }
 
     constexpr ChainLockToken() = default;
 
@@ -125,6 +141,12 @@ class ChainLockToken {
 
     FORCE_INLINE constexpr auto is_valid() const -> bool {
         return m_value != UNLOCKED_VALUE;
+    }
+
+    [[nodiscard]]
+    FORCE_INLINE
+    constexpr auto is_reserved() const -> bool {
+        return is_valid() && m_value < FIRST_DRAWN_VALUE;
     }
 
     /// Ordering is by age, and older is "less". Every ranking decision in the
@@ -155,7 +177,7 @@ class ChainLockTokenGenerator {
     }
 
   private:
-    static inline std::atomic<u64> NEXT_VALUE{ChainLockToken::FIRST_VALUE};
+    static inline std::atomic<u64> NEXT_VALUE{ChainLockToken::FIRST_DRAWN_VALUE};
 };
 
 class TA_CAPABILITY("ChainLock") ChainLock {

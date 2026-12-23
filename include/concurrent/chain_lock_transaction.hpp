@@ -1,0 +1,205 @@
+/// SPDX-License-Identifier: MIT
+/// Copyright (c) 2026 ours Developers
+#ifndef CONCURRENT_CHAIN_LOCK_TRANSACTION_HPP
+#define CONCURRENT_CHAIN_LOCK_TRANSACTION_HPP 1
+
+#include <concurrent/chain_lock.hpp>
+
+#include <concepts>
+#include <type_traits>
+#include <utility>
+
+#include <ustl/option.hpp>
+
+namespace concurrent {
+/// One operation on several chain locks: the token it takes them under, how many it holds, and the
+/// loop that starts it over after a back-off.
+///
+/// The environment derives from it and supplies:
+///   - `static auto active() -> Derived *` and `static auto set_active(Derived *)`: the slot of the
+///     CPU the caller runs on.
+///   - `template <typename Tag> struct StateSaver`: saves what |Tag| names when constructed and
+///     restores it when destroyed; `relax()` restores it, waits once and saves it again.
+///   - `struct Relax`: one turn of a spin loop.
+template <typename Derived>
+class ChainLockTransaction {
+    using Self = ChainLockTransaction;
+
+  public:
+    /// What an attempt asks for instead of returning a value.
+    enum class Action {
+        /// Start over under the same token.
+        Backoff,
+    };
+
+    /// The value of an attempt that has nothing to return.
+    struct Done {};
+
+    /// What one attempt comes to: a value, or an Action.
+    template <typename T = Done>
+    class [[nodiscard]] Result {
+      public:
+        using Value = T;
+
+        Result(Action) {}
+
+        template <typename U>
+            requires(std::constructible_from<T, U &&> &&
+                     !std::same_as<std::remove_cvref_t<U>, Result>)
+        Result(U &&value) : m_value(T(std::forward<U>(value))) {}
+
+        [[nodiscard]]
+        auto is_backoff() const -> bool {
+            return m_value.is_none();
+        }
+
+        [[nodiscard]]
+        auto take() && -> T {
+            return *std::move(m_value);
+        }
+
+      private:
+        ustl::Option<T> m_value;
+    };
+
+    /// Runs |attempt| under one transaction until it returns a value.
+    ///
+    /// Behavior: |attempt| returns a Result and is run again, under the same token, each time it
+    /// returns Action::Backoff. What |Tag| names is saved around each run and restored between two.
+    ///
+    /// Returns:
+    ///   - the value of the attempt that did not back off, or nothing for Result<>.
+    ///
+    /// Pre:
+    ///   - no transaction is active on the CPU.
+    ///   - an attempt that backs off has written nothing the chain locks protect.
+    ///
+    /// Post:
+    ///   - no transaction is active and no chain lock of this one is held.
+    template <typename Tag, typename Attempt>
+    static auto until_done(Tag, Attempt &&attempt) {
+        using Outcome = std::invoke_result_t<Attempt &>;
+
+        // In this order, so that the state is saved before the transaction is the active one and
+        // restored after it no longer is.
+        typename Derived::template StateSaver<Tag> saver;
+        Derived transaction;
+
+        while (true) {
+            Outcome outcome = attempt();
+            if (!outcome.is_backoff()) {
+                if constexpr (std::same_as<typename Outcome::Value, Done>) {
+                    return;
+                } else {
+                    return std::move(outcome).take();
+                }
+            }
+
+            // A lock kept across the wait is one an older walk can wait for while this one waits
+            // for it, and after finalize() there may be writes a second run cannot undo.
+            detail::require(transaction.m_num_locks_held == 0 && !transaction.m_finalized);
+
+            // Not the active one while waiting: the saved state is back, so the CPU may run other
+            // work that begins a transaction of its own.
+            transaction.deactivate();
+            saver.relax();
+            transaction.activate();
+        }
+    }
+
+    /// The transaction of the CPU the caller runs on.
+    ///
+    /// Pre:
+    ///   - one is active.
+    static auto active_ref() -> Derived & {
+        auto *const transaction = Derived::active();
+        detail::require(transaction != nullptr);
+        return *transaction;
+    }
+
+    /// Declares the set of locks complete: the writes may start, and nothing more is acquired.
+    ///
+    /// Pre:
+    ///   - a transaction is active and not finalized.
+    static auto finalize() -> void {
+        auto &transaction = active_ref();
+        detail::require(!transaction.m_finalized);
+        transaction.m_finalized = true;
+    }
+
+    /// Lets the active transaction acquire again, under the same token.
+    ///
+    /// Pre:
+    ///   - it is finalized and holds at most one chain lock.
+    static auto restart() -> void {
+        auto &transaction = active_ref();
+        detail::require(transaction.m_finalized && transaction.m_num_locks_held <= 1);
+        transaction.m_finalized = false;
+    }
+
+    [[nodiscard]]
+    auto token() const -> ChainLockToken {
+        return m_token;
+    }
+
+    [[nodiscard]]
+    auto num_locks_held() const -> u32 {
+        return m_num_locks_held;
+    }
+
+    [[nodiscard]]
+    auto is_finalized() const -> bool {
+        return m_finalized;
+    }
+
+    /// Counts a chain lock taken under token().
+    ///
+    /// Pre:
+    ///   - the transaction is not finalized.
+    auto note_acquired() -> void {
+        detail::require(!m_finalized);
+        ++m_num_locks_held;
+    }
+
+    /// Counts a chain lock of this transaction released.
+    auto note_released() -> void {
+        detail::require(m_num_locks_held > 0);
+        --m_num_locks_held;
+    }
+
+    ChainLockTransaction(Self const &) = delete;
+    auto operator=(Self const &) -> Self & = delete;
+
+  protected:
+    ChainLockTransaction() : m_token(ChainLockTokenGenerator::next()) {
+        activate();
+    }
+
+    ~ChainLockTransaction() {
+        // A lock left behind keeps a token nobody will release: every later walk that meets it
+        // spins or backs off for good.
+        detail::require(m_num_locks_held == 0);
+        deactivate();
+    }
+
+  private:
+    auto activate() -> void {
+        // Two tokens on one CPU: the inner walk is the younger, and backing off it would leave the
+        // outer one's locks held by a CPU that waits.
+        detail::require(Derived::active() == nullptr);
+        Derived::set_active(static_cast<Derived *>(this));
+    }
+
+    auto deactivate() -> void {
+        detail::require(Derived::active() == static_cast<Derived *>(this));
+        Derived::set_active(nullptr);
+    }
+
+    ChainLockToken const m_token;
+    u32 m_num_locks_held{0};
+    bool m_finalized{false};
+};
+
+} // namespace concurrent
+
+#endif // #ifndef CONCURRENT_CHAIN_LOCK_TRANSACTION_HPP
