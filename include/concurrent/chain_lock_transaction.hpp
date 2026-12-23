@@ -62,36 +62,32 @@ class ChainLockTransaction {
         ustl::Option<T> m_value;
     };
 
-    /// What a thread keeps on its stack while another has its CPU: its transaction, null if it has
-    /// none, and the token the reserved one stands in for.
+    /// What a thread keeps on its stack while another has its CPU: its transaction, and the token
+    /// the reserved one stands in for. Empty is what a thread that has never saved one restores.
     struct SavedState {
         Derived *transaction{};
         ChainLockToken token{};
     };
 
-    /// Before a context switch: the active transaction, if there is one, goes on under the reserved
-    /// token number |index|, which every drawn token gives way to.
+    /// Before a context switch: the active transaction goes on under the reserved token number
+    /// |index|, which every drawn token gives way to.
     ///
     /// Behavior: the transaction stays the active one, and the caller puts its token in the locks it
     /// keeps across the switch.
     ///
     /// Returns:
-    ///   - what restore() takes back, empty with no transaction active.
+    ///   - what restore() takes back.
     ///
     /// Pre:
-    ///   - the active transaction is not saved already.
+    ///   - a transaction is active and not saved already.
     ///   - no other CPU uses |index|.
     [[nodiscard]]
     static auto save_and_use_reserved_token(u64 index) -> SavedState {
-        auto *const transaction = Derived::active();
-        if (transaction == nullptr) {
-            return {};
-        }
-
-        auto const token = transaction->m_token;
+        auto &transaction = active_ref();
+        auto const token = transaction.m_token;
         detail::require(!token.is_reserved());
-        transaction->m_token = ChainLockToken::reserved(index);
-        return SavedState{transaction, token};
+        transaction.m_token = ChainLockToken::reserved(index);
+        return SavedState{&transaction, token};
     }
 
     /// After a context switch, on the thread switched to: the CPU's slot takes what that thread

@@ -250,13 +250,11 @@ TEST_F(ChainLockTransactionTest, ASwitchBorrowsTheReservedTokenAndGivesTheTransa
     });
 }
 
-TEST_F(ChainLockTransactionTest, AThreadWithNoTransactionTakesTheSlotBackEmpty) {
-    auto const nothing = FakeTransaction::save_and_use_reserved_token(0);
-
-    until_done([&]() -> Result<> {
+TEST_F(ChainLockTransactionTest, AThreadThatNeverSavedEmptiesTheSlot) {
+    until_done([]() -> Result<> {
         // What the slot holds when such a thread is switched to from this one.
         auto const mine = FakeTransaction::save_and_use_reserved_token(1);
-        FakeTransaction::restore(nothing);
+        FakeTransaction::restore({});
         EXPECT_EQ(FakeTransaction::active(), nullptr);
 
         FakeTransaction::restore(mine);
@@ -282,6 +280,10 @@ TEST_F(ChainLockTransactionDeathTest, NothingIsAcquiredAfterFinalize) {
                      return FakeTransaction::Done{};
                  }),
                  "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, OnlyAnActiveTransactionIsSaved) {
+    EXPECT_DEATH(static_cast<void>(FakeTransaction::save_and_use_reserved_token(0)), "");
 }
 
 TEST_F(ChainLockTransactionDeathTest, ATransactionIsSavedForOneSwitchAtATime) {
