@@ -3,33 +3,62 @@
 ///
 /// The chain lock protocol is a decision table over two token values, so the
 /// interesting half of it is testable without a second thread: hold a lock
-/// under one token and attempt it under another, and check which of the four
-/// results comes back. What that cannot cover is the part that only shows up
-/// under real concurrency -- that two CPUs walking a graph in opposite orders
-/// both finish. That takes a model of the protocol or a run on several CPUs.
+/// under one token, attempt it from a transaction with another, and check
+/// which of the four results comes back. What that cannot cover is the part
+/// that only shows up under real concurrency -- that two CPUs walking a graph
+/// in opposite orders both finish. That takes a model of the protocol or a run
+/// on several CPUs.
+
+#include <concurrent/chain_lock_test_access.hpp>
+#include <concurrent/chain_lock_transaction.hpp>
+
+#include <functional>
+#include <optional>
 
 #include <cassert>
 
-#include <concurrent/chain_lock.hpp>
-
 namespace {
 
-using concurrent::ChainLock;
+using concurrent::ChainLockTestAccess;
 using concurrent::ChainLockToken;
-using concurrent::ChainLockTokenGenerator;
 
-using Result = ChainLock::Result;
+/// What a waiter does between two looks at a lock: counted, so that "did we
+/// spin when we should not have" is an assertion, and where a test lets go of
+/// the lock being waited for.
+struct Spins {
+    unsigned count{0};
+    std::function<void()> on_spin;
+};
 
-/// The spin hint the kernel would supply. Every acquisition in this test is
-/// uncontended or already decided, so it must never run; counting the calls
-/// turns "did we spin when we should not have" into an assertion.
-struct CountingRelax {
-    auto operator()() -> void {
-        calls += 1;
+Spins SPINS;
+
+/// One CPU: a slot for the active transaction. A second transaction is begun
+/// by emptying the slot first, and switching the slot stands for switching CPU.
+class Transaction: public concurrent::ChainLockTransaction<Transaction> {
+  public:
+    struct Relax {
+        auto operator()() const -> void {
+            ++SPINS.count;
+            if (SPINS.on_spin) {
+                SPINS.on_spin();
+            }
+        }
+    };
+
+    static auto active() -> Transaction * {
+        return SLOT;
     }
 
-    unsigned calls{0};
+    static auto set_active(Transaction *transaction) -> void {
+        SLOT = transaction;
+    }
+
+  private:
+    static inline Transaction *SLOT{nullptr};
 };
+
+using ChainLock = concurrent::ChainLock<Transaction>;
+using Result = ChainLock::Result;
 
 static_assert(ChainLockToken{}.value() == ChainLockToken::UNLOCKED_VALUE);
 static_assert(!ChainLockToken{}.is_valid());
@@ -38,62 +67,62 @@ static_assert(ChainLockToken{1} < ChainLockToken{2}, "older tokens compare less"
 static_assert(ChainLockToken{2} == ChainLockToken{2});
 
 auto test_tokens_are_unique_and_increasing() -> void {
-    auto const first = ChainLockTokenGenerator::next();
-    auto const second = ChainLockTokenGenerator::next();
-    auto const third = ChainLockTokenGenerator::next();
+    auto const first = ChainLockTestAccess::draw();
+    Transaction const transaction;
+    auto const third = ChainLockTestAccess::draw();
 
-    assert(first.is_valid() && second.is_valid() && third.is_valid());
-    assert(first < second);
-    assert(second < third);
+    assert(first.is_valid() && third.is_valid());
+    assert(first < transaction.token());
+    assert(transaction.token() < third);
 }
 
 auto test_uncontended_round_trip() -> void {
     ChainLock lock;
-    auto const token = ChainLockTokenGenerator::next();
-    CountingRelax relax;
+    Transaction transaction;
+    SPINS = {};
 
     assert(lock.is_unlocked());
-    assert(!lock.is_held_by(token));
+    assert(!lock.is_held_by_active());
 
-    lock.acquire_first_in_chain(token, relax);
+    lock.acquire_first_in_chain();
     assert(!lock.is_unlocked());
-    assert(lock.is_held_by(token));
-    assert(lock.holder() == token);
-    assert(relax.calls == 0);
+    assert(lock.is_held_by_active());
+    assert(lock.holder() == transaction.token());
+    assert(transaction.num_locks_held() == 1);
+    assert(SPINS.count == 0);
 
-    lock.release(token);
+    lock.release();
     assert(lock.is_unlocked());
+    assert(transaction.num_locks_held() == 0);
 }
 
 /// The arbitration table, one row at a time.
 auto test_arbitration() -> void {
-    auto const older = ChainLockTokenGenerator::next();
-    auto const younger = ChainLockTokenGenerator::next();
-    assert(older < younger);
-
     ChainLock lock;
-    CountingRelax relax;
-    lock.acquire_first_in_chain(younger, relax);
+    auto const older = ChainLockTestAccess::draw();
+    Transaction transaction;
+    auto const younger = ChainLockTestAccess::draw();
+    SPINS = {};
 
-    // Held by the younger: the older transaction outranks it and is told to
-    // keep trying rather than to unwind.
-    assert(lock.try_acquire(older) == Result::Retry);
+    // Held by the younger: the transaction outranks it and is told to keep
+    // trying rather than to unwind.
+    assert(ChainLockTestAccess::hold(lock, younger) == Result::Ok);
+    assert(lock.try_acquire() == Result::Retry);
+    ChainLockTestAccess::drop(lock);
 
-    // The holder meeting its own token is a revisited node, not contention.
-    assert(lock.try_acquire(younger) == Result::Cycle);
+    // Held by the older: the transaction has to back off.
+    assert(ChainLockTestAccess::hold(lock, older) == Result::Ok);
+    assert(lock.try_acquire() == Result::Backoff);
+    assert(!lock.acquire_or_backoff());
+    assert(SPINS.count == 0);
+    assert(transaction.num_locks_held() == 0);
+    ChainLockTestAccess::drop(lock);
 
-    lock.release(younger);
-
-    lock.acquire_first_in_chain(older, relax);
-
-    // Held by the older: the younger transaction has to back off.
-    assert(lock.try_acquire(younger) == Result::Backoff);
-    assert(!lock.acquire_or_backoff(younger, relax));
-    assert(relax.calls == 0);
-
-    lock.release(older);
-    assert(lock.acquire_or_backoff(younger, relax));
-    lock.release(younger);
+    // Met again by the holder: a revisited node, not contention, and counted once.
+    assert(lock.acquire_or_backoff());
+    assert(lock.try_acquire() == Result::Cycle);
+    assert(transaction.num_locks_held() == 1);
+    lock.release();
 }
 
 /// The first lock of a walk waits whoever holds it. With nothing else held
@@ -101,25 +130,20 @@ auto test_arbitration() -> void {
 /// token is younger than every token drawn before it, the common case of
 /// contention.
 auto test_first_lock_waits_for_an_older_holder() -> void {
-    auto const older = ChainLockTokenGenerator::next();
-    auto const younger = ChainLockTokenGenerator::next();
-
     ChainLock lock;
-    CountingRelax unused;
-    lock.acquire_first_in_chain(older, unused);
+    auto const older = ChainLockTestAccess::draw();
+    Transaction transaction;
+    assert(ChainLockTestAccess::hold(lock, older) == Result::Ok);
 
     // The holder lets go from inside the waiter's spin, so one thread is enough
     // and the order is fixed.
-    auto spins = 0u;
-    lock.acquire_first_in_chain(younger, [&] {
-        if (spins++ == 0) {
-            lock.release(older);
-        }
-    });
+    SPINS = {};
+    SPINS.on_spin = [&] { ChainLockTestAccess::drop(lock); };
+    lock.acquire_first_in_chain();
 
-    assert(spins == 1);
-    assert(lock.is_held_by(younger));
-    lock.release(younger);
+    assert(SPINS.count == 1);
+    assert(lock.is_held_by_active());
+    lock.release();
 }
 
 /// The situation the whole facility exists for: two operations reaching the
@@ -129,52 +153,67 @@ auto test_first_lock_waits_for_an_older_holder() -> void {
 auto test_opposite_order_walk_resolves() -> void {
     ChainLock first_node;
     ChainLock second_node;
-    CountingRelax relax;
+    SPINS = {};
 
-    auto const older = ChainLockTokenGenerator::next();
-    auto const younger = ChainLockTokenGenerator::next();
+    // Two walks on two CPUs, the older begun first. The slot is pointed at whichever runs, and is
+    // the one that ends when a transaction is destroyed.
+    std::optional<Transaction> older{std::in_place};
+    Transaction::set_active(nullptr);
+    std::optional<Transaction> younger{std::in_place};
+    auto const run_as = [](std::optional<Transaction> &walk) { Transaction::set_active(&*walk); };
 
     // The older walk takes first_node; the younger walk takes second_node.
     // Under plain spin locks this is already the deadlock.
-    first_node.acquire_first_in_chain(older, relax);
-    second_node.acquire_first_in_chain(younger, relax);
+    run_as(older);
+    first_node.acquire_first_in_chain();
+    run_as(younger);
+    second_node.acquire_first_in_chain();
 
     // The younger walk reaches for first_node and is sent away. It has to
     // drop what it holds -- that is the part no lock can enforce.
-    assert(!first_node.acquire_or_backoff(younger, relax));
-    second_node.release(younger);
+    assert(!first_node.acquire_or_backoff());
+    second_node.release();
 
     // Which is what lets the older walk complete.
-    assert(second_node.acquire_or_backoff(older, relax));
-    first_node.release(older);
-    second_node.release(older);
+    run_as(older);
+    assert(second_node.acquire_or_backoff());
+    first_node.release();
+    second_node.release();
 
     // And now the younger walk, retrying with the same token it started
     // with, gets both.
-    assert(first_node.acquire_or_backoff(younger, relax));
-    assert(second_node.acquire_or_backoff(younger, relax));
-    first_node.release(younger);
-    second_node.release(younger);
+    run_as(younger);
+    assert(first_node.acquire_or_backoff());
+    assert(second_node.acquire_or_backoff());
+    first_node.release();
+    second_node.release();
 
-    assert(relax.calls == 0);
+    assert(SPINS.count == 0);
+
+    younger.reset();
+    run_as(older);
 }
 
+/// A lock carried across a switch goes under the reserved token and comes back.
 auto test_a_holder_renames_its_token() -> void {
     ChainLock lock;
-    auto const drawn = ChainLockTokenGenerator::next();
-    auto const walker = ChainLockTokenGenerator::next();
-    auto const reserved = ChainLockToken::reserved(0);
+    auto const walker = ChainLockTestAccess::draw();
+    Transaction transaction;
+    auto const drawn = transaction.token();
 
-    assert(lock.try_acquire(drawn) == ChainLock::Result::Ok);
-    assert(lock.try_acquire(walker) == ChainLock::Result::Backoff);
+    lock.acquire_first_in_chain();
 
-    lock.sync_token(reserved);
-    assert(lock.is_held_by(reserved));
-    assert(lock.try_acquire(walker) == ChainLock::Result::Backoff);
+    auto const saved = Transaction::save_and_use_reserved_token(0);
+    lock.sync_token();
+    assert(lock.holder() == ChainLockToken::reserved(0));
+    assert(ChainLockTestAccess::hold(lock, walker) == Result::Backoff);
 
-    lock.sync_token(ChainLockTokenGenerator::next());
-    assert(lock.try_acquire(walker) == ChainLock::Result::Retry);
-    lock.release(lock.holder());
+    Transaction::restore(saved);
+    lock.sync_token();
+    assert(lock.holder() == drawn);
+    assert(ChainLockTestAccess::hold(lock, walker) == Result::Retry);
+
+    lock.release();
     assert(lock.is_unlocked());
 }
 

@@ -4,6 +4,7 @@ cpp_interface("headers") {
   public = [
     "include/concurrent/chain_lock.hpp",
     "include/concurrent/chain_lock_guard.hpp",
+    "include/concurrent/chain_lock_test_access.hpp",
     "include/concurrent/chain_lock_transaction.hpp",
   ]
 

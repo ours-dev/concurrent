@@ -6,6 +6,7 @@
 /// by the hook run while the transaction is between two attempts.
 
 #include <concurrent/chain_lock_guard.hpp>
+#include <concurrent/chain_lock_test_access.hpp>
 #include <concurrent/chain_lock_transaction.hpp>
 
 #include <functional>
@@ -16,9 +17,8 @@
 // NOLINTBEGIN(modernize-use-trailing-return-type)
 namespace {
 
-using concurrent::ChainLock;
+using concurrent::ChainLockTestAccess;
 using concurrent::ChainLockToken;
-using concurrent::ChainLockTokenGenerator;
 
 struct InterruptsOff {};
 
@@ -76,7 +76,8 @@ struct FakeTransaction::StateSaver<InterruptsOff> {
     bool saved;
 };
 
-using Guard = concurrent::ChainLockGuard<FakeTransaction>;
+using ChainLock = concurrent::ChainLock<FakeTransaction>;
+using Guard = concurrent::ChainLockGuard<ChainLock>;
 template <typename T = FakeTransaction::Done>
 using Result = FakeTransaction::Result<T>;
 using Action = FakeTransaction::Action;
@@ -102,7 +103,7 @@ TEST_F(ChainLockTransactionTest, AnAttemptRunsUnderAnActiveTransactionWithItsSta
 
         Guard const guard{lock};
         EXPECT_EQ(FakeTransaction::active_ref().num_locks_held(), 1u);
-        EXPECT_TRUE(lock.is_held_by(FakeTransaction::active_ref().token()));
+        EXPECT_TRUE(lock.is_held_by_active());
         return 7;
     });
 
@@ -123,11 +124,11 @@ TEST_F(ChainLockTransactionTest, AnAttemptMayReturnNothing) {
 
 TEST_F(ChainLockTransactionTest, ABackoffKeepsTheTokenAndRestoresTheSavedState) {
     // Drawn before the transaction's, so older: the transaction has to give way.
-    auto const older = ChainLockTokenGenerator::next();
+    auto const older = ChainLockTestAccess::draw();
 
     ChainLock first;
     ChainLock second;
-    ASSERT_EQ(second.try_acquire(older), ChainLock::Result::Ok);
+    ASSERT_EQ(ChainLockTestAccess::hold(second, older), ChainLock::Result::Ok);
 
     auto backoffs = 0;
     CPU.between_attempts = [&] {
@@ -135,7 +136,7 @@ TEST_F(ChainLockTransactionTest, ABackoffKeepsTheTokenAndRestoresTheSavedState) 
         EXPECT_TRUE(CPU.interrupts);
         EXPECT_EQ(FakeTransaction::active(), nullptr);
         EXPECT_TRUE(first.is_unlocked());
-        second.release(older);
+        ChainLockTestAccess::drop(second);
     };
 
     ChainLockToken tokens[2];
@@ -160,11 +161,11 @@ TEST_F(ChainLockTransactionTest, ABackoffKeepsTheTokenAndRestoresTheSavedState) 
 }
 
 TEST_F(ChainLockTransactionTest, TheFirstLockWaitsForAnOlderHolder) {
-    auto const older = ChainLockTokenGenerator::next();
+    auto const older = ChainLockTestAccess::draw();
 
     ChainLock lock;
-    ASSERT_EQ(lock.try_acquire(older), ChainLock::Result::Ok);
-    CPU.on_spin = [&] { lock.release(older); };
+    ASSERT_EQ(ChainLockTestAccess::hold(lock, older), ChainLock::Result::Ok);
+    CPU.on_spin = [&] { ChainLockTestAccess::drop(lock); };
 
     until_done([&]() -> Result<> {
         Guard const guard{lock};
@@ -177,8 +178,8 @@ TEST_F(ChainLockTransactionTest, TheFirstLockWaitsForAnOlderHolder) {
 TEST_F(ChainLockTransactionTest, AGuardReleasesOnceWhetherAskedToOrNot) {
     ChainLock first;
     ChainLock held;
-    auto const other = ChainLockTokenGenerator::next();
-    ASSERT_EQ(held.try_acquire(other), ChainLock::Result::Ok);
+    auto const other = ChainLockTestAccess::draw();
+    ASSERT_EQ(ChainLockTestAccess::hold(held, other), ChainLock::Result::Ok);
 
     until_done([&]() -> Result<> {
         Guard guard{first};
@@ -192,7 +193,7 @@ TEST_F(ChainLockTransactionTest, AGuardReleasesOnceWhetherAskedToOrNot) {
         return FakeTransaction::Done{};
     });
 
-    held.release(other);
+    ChainLockTestAccess::drop(held);
 }
 
 TEST_F(ChainLockTransactionTest, RestartOpensAFinalizedTransactionAgain) {
@@ -217,7 +218,7 @@ TEST_F(ChainLockTransactionTest, RestartOpensAFinalizedTransactionAgain) {
 TEST_F(ChainLockTransactionTest, ReservedTokensAreOlderThanDrawnOnes) {
     auto const oldest = ChainLockToken::reserved(0);
     auto const youngest = ChainLockToken::reserved(ChainLockToken::RESERVED_VALUES - 1);
-    auto const drawn = ChainLockTokenGenerator::next();
+    auto const drawn = ChainLockTestAccess::draw();
 
     EXPECT_TRUE(oldest.is_reserved());
     EXPECT_TRUE(youngest.is_reserved());
@@ -227,9 +228,9 @@ TEST_F(ChainLockTransactionTest, ReservedTokensAreOlderThanDrawnOnes) {
     EXPECT_LT(youngest, drawn);
 
     ChainLock lock;
-    ASSERT_EQ(lock.try_acquire(youngest), ChainLock::Result::Ok);
-    EXPECT_EQ(lock.try_acquire(drawn), ChainLock::Result::Backoff);
-    lock.release(youngest);
+    ASSERT_EQ(ChainLockTestAccess::hold(lock, youngest), ChainLock::Result::Ok);
+    EXPECT_EQ(ChainLockTestAccess::hold(lock, drawn), ChainLock::Result::Backoff);
+    ChainLockTestAccess::drop(lock);
 }
 
 TEST_F(ChainLockTransactionTest, ASwitchBorrowsTheReservedTokenAndGivesTheTransactionBack) {
@@ -277,6 +278,20 @@ TEST_F(ChainLockTransactionDeathTest, NothingIsAcquiredAfterFinalize) {
     EXPECT_DEATH(until_done([&]() -> Result<> {
                      FakeTransaction::finalize();
                      Guard const guard{lock};
+                     return FakeTransaction::Done{};
+                 }),
+                 "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, AChainLockIsTakenOnlyInATransaction) {
+    ChainLock lock;
+    EXPECT_DEATH(static_cast<void>(lock.try_acquire()), "");
+}
+
+TEST_F(ChainLockTransactionDeathTest, ATransactionEndsHoldingNoLock) {
+    ChainLock lock;
+    EXPECT_DEATH(until_done([&]() -> Result<> {
+                     EXPECT_EQ(lock.try_acquire(), ChainLock::Result::Ok);
                      return FakeTransaction::Done{};
                  }),
                  "");

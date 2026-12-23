@@ -69,23 +69,20 @@ namespace concurrent {
 /// dropping locks, and it has no way to undo writes; anything already written
 /// would be left visible to the operation that displaced us.
 ///
-/// ## What this class deliberately is not
+/// ## The lock and the transaction
 ///
-/// It knows nothing about transactions. A wrapped design threads every lock
-/// over a `Transaction` type that supplies the active token and the debug
-/// accounting, so the lock can assert on its own that a first-in-chain
-/// acquisition holds nothing else. Here the token is an explicit argument and
-/// the bookkeeping -- which token is current on this CPU, how many locks it
-/// holds, whether it has already begun mutating -- belongs to the transaction
-/// layer above, which holds locks rather than being woven into them. That
-/// keeps this library free of any environment: it builds and is tested on the
-/// host, with no per-CPU state and no kernel headers behind it.
+/// A lock is a ChainLock<Transaction>: it is taken and released in the
+/// transaction active on the caller's CPU, puts that transaction's token in its
+/// word, and counts itself there. So no caller holds a token, a lock cannot be
+/// taken outside a transaction or after its set was declared complete, and a
+/// transaction that ends holding one traps. |Transaction| is the environment's
+/// ChainLockTransaction, which keeps this library free of any environment: it
+/// builds and is tested on the host, on a fake one.
 ///
-/// It is also not interrupt-safe by itself. Like any spin lock, a chain lock
-/// must be held with local interrupts disabled -- an interrupt handler that
-/// reached for a lock held by the CPU it interrupted would spin against a
-/// token that can never be released. Enforcing that is the transaction
-/// layer's job as well.
+/// A lock is not interrupt-safe by itself. Like any spin lock it is held with
+/// local interrupts disabled -- a handler that reached for a lock held by the
+/// CPU it interrupted would spin against a token that can never be released --
+/// and the transaction's state saver is what sees to that.
 namespace detail {
     /// This library has to be usable from the host unit tests, so it cannot
     /// reach for anything that panics through the kernel's console. Cases
@@ -171,15 +168,21 @@ class ChainLockToken {
 /// which fetch_add gives on its own. At one draw per nanosecond a u64 takes
 /// about 585 years to wrap, so the wrap is not handled.
 class ChainLockTokenGenerator {
-  public:
-    FORCE_INLINE static auto next() -> ChainLockToken {
+    template <typename Derived>
+    friend class ChainLockTransaction;
+    friend class ChainLockTestAccess;
+
+    FORCE_INLINE
+    static auto next() -> ChainLockToken {
         return ChainLockToken{NEXT_VALUE.fetch_add(1, std::memory_order_relaxed)};
     }
 
-  private:
     static inline std::atomic<u64> NEXT_VALUE{ChainLockToken::FIRST_DRAWN_VALUE};
 };
 
+/// A chain lock of the transactions of type |Transaction|, which supplies `active_ref()` and
+/// `struct Relax`: see "The lock and the transaction" above.
+template <typename Transaction>
 class TA_CAPABILITY("ChainLock") ChainLock {
     using Self = ChainLock;
 
@@ -217,9 +220,127 @@ class TA_CAPABILITY("ChainLock") ChainLock {
     auto operator=(Self const &) -> Self & = delete;
     auto operator=(Self &&) -> Self & = delete;
 
-    /// One attempt, no spinning. The whole protocol is this function; the
-    /// others are loops around it.
-    auto try_acquire(ChainLockToken token) -> Result {
+    /// One attempt, no spinning.
+    ///
+    /// Returns:
+    ///   - Ok: held, and counted in the transaction.
+    ///   - Retry, Backoff or Cycle, by who holds it; nothing changed.
+    ///
+    /// Pre:
+    ///   - a transaction is active and not finalized.
+    auto try_acquire() -> Result {
+        auto &transaction = Transaction::active_ref();
+        auto const result = exchange_in(transaction.token());
+        if (result == Result::Ok) {
+            transaction.note_acquired();
+        }
+        return result;
+    }
+
+    /// Takes the lock for a walk, spinning only while the transaction is older than the holder.
+    ///
+    /// Returns:
+    ///   - Ok: held.
+    ///   - Backoff: the holder is older.
+    ///   - Cycle: the transaction holds it already; nothing changed.
+    ///
+    /// Pre:
+    ///   - a transaction is active and not finalized.
+    [[nodiscard]]
+    auto acquire_in_chain() -> Result {
+        while (true) {
+            auto const result = try_acquire();
+            if (result != Result::Retry) {
+                return result;
+            }
+            typename Transaction::Relax{}();
+        }
+    }
+
+    /// acquire_in_chain() for a caller that cannot meet a cycle, and traps on one.
+    ///
+    /// Returns:
+    ///   - true: held.
+    ///   - false: the holder is older.
+    [[nodiscard]]
+    TA_TRY_ACQUIRE(true) auto acquire_or_backoff() -> bool {
+        auto const result = acquire_in_chain();
+        detail::require(result != Result::Cycle);
+        return result == Result::Ok;
+    }
+
+    /// Takes the first lock of the transaction's set, spinning until it is ours.
+    ///
+    /// Behavior: waits whoever holds it, older or younger: with nothing else held there is nothing
+    /// to give up.
+    ///
+    /// Pre:
+    ///   - a transaction is active, not finalized, and holds no chain lock.
+    TA_ACQUIRE()
+    auto acquire_first_in_chain() -> void {
+        auto &transaction = Transaction::active_ref();
+        detail::require(transaction.num_locks_held() == 0);
+
+        while (exchange_in(transaction.token()) != Result::Ok) {
+            // A load keeps the line shared among the waiters until the holder writes it.
+            do {
+                typename Transaction::Relax{}();
+            } while (!is_unlocked());
+        }
+        transaction.note_acquired();
+    }
+
+    /// Releases the lock.
+    ///
+    /// Behavior: a single release store is enough: these locks are pure spin locks with no waiter
+    /// queue.
+    ///
+    /// Pre:
+    ///   - the active transaction holds the lock.
+    TA_RELEASE()
+    auto release() -> void {
+        DEBUG_ASSERT(is_held_by_active());
+        Transaction::active_ref().note_released();
+        m_state.store(ChainLockToken::UNLOCKED_VALUE, std::memory_order_release);
+    }
+
+    /// Puts the active transaction's token in the word of a held lock, in place of the one it was
+    /// taken under: a lock carried across a context switch changes hands with its claim.
+    ///
+    /// Pre:
+    ///   - the caller holds the lock.
+    auto sync_token() -> void {
+        DEBUG_ASSERT(!is_unlocked());
+        // Publishes nothing: the lock stays held, and what its holder wrote is published by the
+        // release.
+        m_state.store(Transaction::active_ref().token().value(), std::memory_order_relaxed);
+    }
+
+    /// Whether the active transaction's token is the one in the word.
+    FORCE_INLINE
+    auto is_held_by_active() const -> bool {
+        return m_state.load(std::memory_order_relaxed) == Transaction::active_ref().token().value();
+    }
+
+    FORCE_INLINE
+    auto is_unlocked() const -> bool {
+        return m_state.load(std::memory_order_relaxed) == ChainLockToken::UNLOCKED_VALUE;
+    }
+
+    /// The holder's token, for diagnostics only.
+    ///
+    /// Behavior: anything that acts on this value is racing: the holder may release between the
+    /// load and the use.
+    FORCE_INLINE
+    auto holder() const -> ChainLockToken {
+        return ChainLockToken{m_state.load(std::memory_order_relaxed)};
+    }
+
+  private:
+    friend class ChainLockTestAccess;
+
+    /// The whole protocol: one compare-exchange, and the ranking when it fails.
+    auto exchange_in(ChainLockToken token) -> Result {
         DEBUG_ASSERT(token.is_valid());
 
         u64 observed = ChainLockToken::UNLOCKED_VALUE;
@@ -245,105 +366,6 @@ class TA_CAPABILITY("ChainLock") ChainLock {
         return Result::Cycle;
     }
 
-    /// Acquires, spinning while we outrank the holder, and reports whether
-    /// the caller has to unwind.
-    ///
-    /// |relax| is the spin-loop hint -- `arch::spin_loop_hint()` in the
-    /// kernel, a no-op in the host tests. It is a function parameter rather
-    /// than a template parameter on the class so that one ChainLock type
-    /// serves every caller: making it part of the type would fork the lock
-    /// into as many incompatible types as there are hints, and a lock's
-    /// identity has nothing to do with how a waiter passes the time.
-    template <typename Relax>
-    [[nodiscard]]
-    TA_TRY_ACQUIRE(true) auto acquire_or_backoff(ChainLockToken token, Relax &&relax) -> bool {
-        while (true) {
-            switch (try_acquire(token)) {
-                case Result::Ok:
-                    return true;
-                case Result::Retry:
-                    relax();
-                    continue;
-                case Result::Backoff:
-                    return false;
-                case Result::Cycle:
-                    // Reaching a cycle here means the caller walked into a
-                    // node it had already locked without noticing. Callers
-                    // that can legitimately meet one must use try_acquire()
-                    // and answer for it.
-                    detail::require(false);
-                    return false;
-            }
-        }
-    }
-
-    /// Acquires the first lock of a chain, spinning until it is ours.
-    ///
-    /// Behavior: waits whoever holds it, older or younger. Traps when |token|
-    /// holds it already.
-    ///
-    /// Pre:
-    ///   - the caller holds no other chain lock.
-    template <typename Relax>
-    TA_ACQUIRE()
-    auto acquire_first_in_chain(ChainLockToken token, Relax &&relax) -> void {
-        while (true) {
-            auto const result = try_acquire(token);
-            if (result == Result::Ok) {
-                return;
-            }
-
-            // With nothing else held there is nothing to give up, so Backoff is
-            // waited out like Retry. A cycle means this was not the first lock.
-            detail::require(result != Result::Cycle);
-
-            // A load keeps the line shared among the waiters until the holder writes it.
-            do {
-                relax();
-            } while (!is_unlocked());
-        }
-    }
-
-    /// Puts |token| in the word of a held lock, in place of the one it was taken under: a holder
-    /// that changes its own claim, as one does across a context switch.
-    ///
-    /// Pre:
-    ///   - the caller holds the lock.
-    auto sync_token(ChainLockToken token) -> void {
-        DEBUG_ASSERT(token.is_valid() && !is_unlocked());
-        // Publishes nothing: the lock stays held, and what its holder wrote is published by the
-        // release.
-        m_state.store(token.value(), std::memory_order_relaxed);
-    }
-
-    /// Releases the lock, which must be held under |token|. A single release
-    /// store is enough: these locks are pure spin locks with no waiter queue.
-    TA_RELEASE()
-    auto release(ChainLockToken token) -> void {
-        DEBUG_ASSERT(is_held_by(token));
-        // The token is the assertion's only reader, and DEBUG_ASSERT compiles
-        // away entirely where KERNEL_DEBUG_LEVEL is undefined -- the host
-        // tests -- so say out loud that dropping it there is intended.
-        static_cast<void>(token);
-
-        m_state.store(ChainLockToken::UNLOCKED_VALUE, std::memory_order_release);
-    }
-
-    FORCE_INLINE auto is_held_by(ChainLockToken token) const -> bool {
-        return m_state.load(std::memory_order_relaxed) == token.value();
-    }
-
-    FORCE_INLINE auto is_unlocked() const -> bool {
-        return m_state.load(std::memory_order_relaxed) == ChainLockToken::UNLOCKED_VALUE;
-    }
-
-    /// The holder's token, for diagnostics only. Anything that acts on this
-    /// value is racing: the holder may release between the load and the use.
-    FORCE_INLINE auto holder() const -> ChainLockToken {
-        return ChainLockToken{m_state.load(std::memory_order_relaxed)};
-    }
-
-  private:
     static_assert(std::atomic<u64>::is_always_lock_free,
                   "a chain lock's state word is read on the contention path of every "
                   "acquire; a lock-free atomic is the entire point");
