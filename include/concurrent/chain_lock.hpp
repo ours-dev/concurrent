@@ -257,13 +257,11 @@ class TA_CAPABILITY("ChainLock") ChainLock {
 
     /// Acquires the first lock of a chain, spinning until it is ours.
     ///
-    /// Back-off cannot happen here and the return type says so: backing off
-    /// means dropping the locks already held, and by definition there are
-    /// none yet. An operation whose walk starts at a known node therefore
-    /// pays no retry loop for its first hop. The caller has to be honest
-    /// about "first" -- that it holds no other chain lock is a fact only the
-    /// transaction layer can check, which is where the assertion for it
-    /// lives.
+    /// Behavior: waits whoever holds it, older or younger. Traps when |token|
+    /// holds it already.
+    ///
+    /// Pre:
+    ///   - the caller holds no other chain lock.
     template <typename Relax>
     TA_ACQUIRE()
     auto acquire_first_in_chain(ChainLockToken token, Relax &&relax) -> void {
@@ -273,11 +271,14 @@ class TA_CAPABILITY("ChainLock") ChainLock {
                 return;
             }
 
-            // Backoff is impossible with nothing held, and a cycle needs a
-            // lock we already took. Either one means the caller lied about
-            // this being the first hop.
-            detail::require(result == Result::Retry);
-            relax();
+            // With nothing else held there is nothing to give up, so Backoff is
+            // waited out like Retry. A cycle means this was not the first lock.
+            detail::require(result != Result::Cycle);
+
+            // A load keeps the line shared among the waiters until the holder writes it.
+            do {
+                relax();
+            } while (!is_unlocked());
         }
     }
 

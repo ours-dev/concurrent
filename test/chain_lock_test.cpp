@@ -96,6 +96,32 @@ auto test_arbitration() -> void {
     lock.release(younger);
 }
 
+/// The first lock of a walk waits whoever holds it. With nothing else held
+/// there is nothing to give up, so an older holder is waited for too: the walk's
+/// token is younger than every token drawn before it, the common case of
+/// contention.
+auto test_first_lock_waits_for_an_older_holder() -> void {
+    auto const older = ChainLockTokenGenerator::next();
+    auto const younger = ChainLockTokenGenerator::next();
+
+    ChainLock lock;
+    CountingRelax unused;
+    lock.acquire_first_in_chain(older, unused);
+
+    // The holder lets go from inside the waiter's spin, so one thread is enough
+    // and the order is fixed.
+    auto spins = 0u;
+    lock.acquire_first_in_chain(younger, [&] {
+        if (spins++ == 0) {
+            lock.release(older);
+        }
+    });
+
+    assert(spins == 1);
+    assert(lock.is_held_by(younger));
+    lock.release(younger);
+}
+
 /// The situation the whole facility exists for: two operations reaching the
 /// same pair of nodes in opposite orders. Driven by hand here, so the
 /// interleaving is the worst one rather than whichever one the scheduler
@@ -139,6 +165,7 @@ auto main() -> int {
     test_tokens_are_unique_and_increasing();
     test_uncontended_round_trip();
     test_arbitration();
+    test_first_lock_waits_for_an_older_holder();
     test_opposite_order_walk_resolves();
     return 0;
 }
