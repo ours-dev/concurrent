@@ -24,9 +24,9 @@ namespace concurrent {
 /// opposite orders, which deadlocks any lock whose only offer is "wait until
 /// it is yours".
 ///
-/// `thread_lock` -- and replacing that lock is exactly why this facility
-/// exists. This kernel does not want a global thread lock, so the per-object
-/// locks have to carry an arbitration rule of their own.
+/// One global thread lock would make such a walk safe. This kernel does not want
+/// one, and doing without it is why this facility exists: the per-object locks
+/// carry an arbitration rule of their own.
 ///
 /// ## The protocol
 ///
@@ -84,13 +84,11 @@ namespace concurrent {
 /// CPU it interrupted would spin against a token that can never be released --
 /// and the transaction's state saver is what sees to that.
 namespace detail {
-    /// This library has to be usable from the host unit tests, so it cannot
-    /// reach for anything that panics through the kernel's console. Cases
-    /// that are a programming error rather than a state a caller can be in
-    /// use DEBUG_ASSERT (which compiles away where KERNEL_DEBUG_LEVEL is not
-    /// defined at all, host builds included); this covers the few that must
-    /// hold even in a release kernel, where stopping now beats corrupting the
-    /// wait graph.
+    /// Traps unless |condition| holds, in every build.
+    ///
+    /// Behavior: for a programming error that would corrupt the wait graph. It is a trap and not a
+    /// panic because the library also builds on the host, where there is no kernel console and
+    /// DEBUG_ASSERT compiles to nothing.
     FORCE_INLINE constexpr auto require(bool condition) noexcept -> void {
         if (!condition) {
             __builtin_trap();
