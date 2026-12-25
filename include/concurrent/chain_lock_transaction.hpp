@@ -121,11 +121,27 @@ class ChainLockTransaction {
     ///   - no transaction is active and no chain lock of this one is held.
     template <typename Tag, typename Attempt>
     static auto until_done(Tag, Attempt &&attempt) {
+        typename Derived::template StateSaver<Tag> saver;
+        return until_done_under(saver, attempt);
+    }
+
+    /// until_done() under state that the caller has saved, for one whose next step needs it saved.
+    ///
+    /// Behavior: |saver|'s relax() restores the state between two attempts and saves it again.
+    ///
+    /// Returns:
+    ///   - as until_done().
+    ///
+    /// Pre:
+    ///   - as until_done(), and |saver| holds the state saved.
+    ///
+    /// Post:
+    ///   - as until_done(), and the state is still saved: |saver| restores it.
+    template <typename Saver, typename Attempt>
+    static auto until_done_under(Saver &saver, Attempt &&attempt) {
         using Outcome = std::invoke_result_t<Attempt &>;
 
-        // In this order, so that the state is saved before the transaction is the active one and
-        // restored after it no longer is.
-        typename Derived::template StateSaver<Tag> saver;
+        // Ends before the caller's state is restored: it is the active one only under it.
         Derived transaction;
 
         while (true) {

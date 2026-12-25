@@ -160,6 +160,37 @@ TEST_F(ChainLockTransactionTest, ABackoffKeepsTheTokenAndRestoresTheSavedState) 
     EXPECT_TRUE(second.is_unlocked());
 }
 
+TEST_F(ChainLockTransactionTest, UntilDoneUnderACallersStateLeavesItSaved) {
+    // Drawn before the transaction's, so older: the transaction has to give way.
+    auto const older = ChainLockTestAccess::draw();
+
+    ChainLock first;
+    ChainLock second;
+    ASSERT_EQ(ChainLockTestAccess::hold(second, older), ChainLock::Result::Ok);
+
+    auto interrupts_between = false;
+    CPU.between_attempts = [&] {
+        interrupts_between = CPU.interrupts;
+        ChainLockTestAccess::drop(second);
+    };
+
+    {
+        FakeTransaction::StateSaver<InterruptsOff> saver;
+        FakeTransaction::until_done_under(saver, [&]() -> Result<> {
+            Guard const first_guard{first};
+            Guard second_guard{second, Guard::DEFER};
+            if (!second_guard.acquire_or_backoff()) {
+                return Action::Backoff;
+            }
+            return FakeTransaction::Done{};
+        });
+        EXPECT_TRUE(interrupts_between) << "the caller's state is back between two attempts";
+        EXPECT_FALSE(CPU.interrupts) << "and still saved when the last one has returned";
+        EXPECT_EQ(FakeTransaction::active(), nullptr);
+    }
+    EXPECT_TRUE(CPU.interrupts) << "until the caller's saver goes";
+}
+
 TEST_F(ChainLockTransactionTest, TheFirstLockWaitsForAnOlderHolder) {
     auto const older = ChainLockTestAccess::draw();
 
